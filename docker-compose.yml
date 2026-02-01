@@ -1,0 +1,101 @@
+version: "3.8"
+
+services:
+  # Primary Database (Writes)
+  postgres-primary:
+    image: postgres:15-alpine
+    container_name: loading-demo-primary
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-app_db}
+      REPLICATION_USER: ${REPLICATION_USER:-replicator}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicapass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+      - ./docker/primary-init:/docker-entrypoint-initdb.d
+    command: |
+      postgres 
+      -c wal_level=replica 
+      -c hot_standby=on 
+      -c max_wal_senders=10 
+      -c max_replication_slots=10 
+      -c hot_standby_feedback=on
+    networks:
+      - db-network
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-user} -d ${POSTGRES_DB:-app_db}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Read Replica (Reads)
+  postgres-replica:
+    image: postgres:15-alpine
+    container_name: loading-demo-replica
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      REPLICATION_USER: ${REPLICATION_USER:-replicator}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicapass}
+      PGDATA: /var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+    networks:
+      - db-network
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    # Script to bootstrap replica from primary if data is missing
+    entrypoint: |
+      bash -c "
+      if [ ! -s \"$$PGDATA/PG_VERSION\" ]; then
+        echo 'Waiting for primary to be ready...'
+        until pg_isready -h postgres-primary -p 5432 -U $$POSTGRES_USER; do 
+          sleep 2
+        done
+        
+        echo 'Starting base backup from primary...'
+        PGPASSWORD=$$REPLICATION_PASSWORD pg_basebackup \
+          -h postgres-primary \
+          -p 5432 \
+          -U $$REPLICATION_USER \
+          -D $$PGDATA \
+          -Fp -Xs -P -R
+          
+        echo 'Backup complete. Fixing permissions...'
+        chown -R postgres:postgres $$PGDATA
+        chmod 700 $$PGDATA
+      fi
+
+      echo 'Starting Replica...'
+      docker-entrypoint.sh postgres
+      "
+
+  # Redis Cache
+  redis:
+    image: redis:alpine
+    container_name: loading-demo-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    networks:
+      - db-network
+
+volumes:
+  postgres_primary_data:
+  postgres_replica_data:
+
+networks:
+  db-network:
+    driver: bridge
