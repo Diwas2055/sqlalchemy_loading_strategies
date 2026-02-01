@@ -82,6 +82,52 @@ services:
       docker-entrypoint.sh postgres
       "
 
+  # Read Replica 2 (Reads)
+  postgres-replica-2:
+    image: postgres:15-alpine
+    container_name: loading-demo-replica-2
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      REPLICATION_USER: ${REPLICATION_USER:-replicator}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicapass}
+      PGDATA: /var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_replica_data_2:/var/lib/postgresql/data
+    networks:
+      - db-network
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    # Script to bootstrap replica from primary if data is missing
+    entrypoint: |
+      bash -c "
+      if [ ! -s \"$$PGDATA/PG_VERSION\" ]; then
+        echo 'Waiting for primary to be ready...'
+        until pg_isready -h postgres-primary -p 5432 -U $$POSTGRES_USER; do 
+          sleep 2
+        done
+        
+        echo 'Starting base backup from primary...'
+        PGPASSWORD=$$REPLICATION_PASSWORD pg_basebackup \
+          -h postgres-primary \
+          -p 5432 \
+          -U $$REPLICATION_USER \
+          -D $$PGDATA \
+          -Fp -Xs -P -R
+          
+        echo 'Backup complete. Fixing permissions...'
+        chown -R postgres:postgres $$PGDATA
+        chmod 700 $$PGDATA
+      fi
+
+      echo 'Starting Replica 2...'
+      docker-entrypoint.sh postgres
+      "
+
   # Redis Cache
   redis:
     image: redis:alpine
@@ -95,6 +141,7 @@ services:
 volumes:
   postgres_primary_data:
   postgres_replica_data:
+  postgres_replica_data_2:
 
 networks:
   db-network:
